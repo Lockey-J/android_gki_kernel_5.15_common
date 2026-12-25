@@ -1,13 +1,6 @@
-name: Build GKI Kernel
+name: Build GKI Kernel (vanilla baseline, no KSU)
 
 on:
-  push:
-    branches:
-      - serein
-      - copilot/create-workflow-script-for-kernel
-  pull_request:
-    branches:
-      - copilot/create-workflow-script-for-kernel
   workflow_dispatch:
 
 jobs:
@@ -24,7 +17,6 @@ jobs:
       uses: actions/checkout@v4
       with:
         path: android_gki_kernel_5.15_common
-        submodules: recursive
 
     - name: Free Disk Space
       run: |
@@ -40,7 +32,6 @@ jobs:
     - name: Setup Swap
       run: |
         echo "Setting up swap space..."
-        # Remove existing swapfile if it exists to avoid "Text file busy" error
         sudo swapoff /swapfile || true
         sudo rm -f /swapfile
         sudo fallocate -l 8G /swapfile
@@ -73,7 +64,6 @@ jobs:
 
     - name: Prepare Workspace Directory
       run: |
-        # 创建 workspace 目录结构，以便缓存能正确恢复
         mkdir -p gki_build_workspace/prebuilts/clang/host/linux-x86
         mkdir -p gki_build_workspace/.repo
         mkdir -p gki_build_workspace/build
@@ -95,8 +85,6 @@ jobs:
       run: |
         cd android_gki_kernel_5.15_common
         chmod +x build_gki.sh
-        # 运行构建脚本，它会自动处理环境设置、配置修复、构建和打包
-        # 设置 Bazel 资源限制以防止 OOM
         export BAZEL_FLAGS="--local_ram_resources=10240 --local_cpu_resources=4"
         ./build_gki.sh
 

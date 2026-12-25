@@ -2,8 +2,10 @@
 set -e
 
 # ==============================================================================
-# GKI Kernel Build Script for Xiaomi 13 (fuxi)
-# Environment: Arch Linux / Android 13 / Kernel 5.15
+# GKI Kernel Build Script for Redmi K60 Ultra (corot)
+#   GKI android13-5.15 (5.15.209) + SukiSU-Nova (builtin 35203)
+#   + SUSFS v2.4.0 (inline hooks) + NoMount (latest)
+#   --ksu 时启用以上三项；不启用网络增强(BBRv3/IPSet/Qdisc/CIFS)、ZRAM/LZ4KD
 # ==============================================================================
 
 # Get script directory
@@ -22,6 +24,8 @@ source "$LIB_DIR/workspace.sh"
 source "$LIB_DIR/version.sh"
 source "$LIB_DIR/ccache.sh"
 source "$LIB_DIR/ksu.sh"
+source "$LIB_DIR/susfs.sh"
+source "$LIB_DIR/nomount.sh"
 source "$LIB_DIR/bazel.sh"
 
 # ==============================================================================
@@ -37,7 +41,7 @@ show_usage() {
     echo "Usage: $0 [OPTIONS]"
     echo ""
     echo "Options:"
-    echo "  --ksu          Enable KernelSU support"
+    echo "  --ksu          Enable SukiSU-Nova (builtin 35203) + SUSFS v2.4.0 (inline hooks) + NoMount (latest)"
     echo "  --ak3          Only pack anykernel.zip (skip build)"
     echo "  --img          Only pack boot.img and Image.gz (skip build)"
     echo "  --profile      Build performance profile: max (default), balanced, cool"
@@ -129,24 +133,28 @@ if [ -d "$WORKSPACE_DIR/common" ]; then
     log "✓ Source tree cleaned"
 fi
 
-# 3. Apply Configuration Fixes (修改 gki_defconfig)
-# 注意：config_fixes.sh 应该只修改 common/arch/arm64/configs/gki_defconfig
+# 3. 特性集成（在配置之前完成源码补丁，确保 Kconfig 选项/符号已就绪）
+#    SukiSU-Nova (builtin) -> SUSFS v2.4.0 (inline hooks) -> NoMount (latest)
+if [ "$ENABLE_KSU" = true ]; then
+    setup_kernelsu
+    setup_susfs
+    setup_nomount
+else
+    log "未指定 --ksu：跳过 SukiSU-Nova / SUSFS / NoMount 集成（仅原版 GKI 构建）"
+fi
+
+# 4. Apply Configuration Fixes (修改 gki_defconfig：KSU/SUSFS/NoMount 开关 + stamp.bzl)
+# 注意：config_fixes.sh 只修改 common/arch/arm64/configs/gki_defconfig
 # 不要直接去生成 .config，否则 Bazel 又会报错
 apply_config_fixes
 
-# 3.1 Setup KernelSU (if enabled)
-# KSU setup 可能会修改源码，确保修改的是源码文件而不是生成文件
-if [ "$ENABLE_KSU" = true ]; then
-    setup_kernelsu
-fi
-
-# 4. Version Customization
+# 5. Version Customization
 customize_version
 
-# 5. CCache Configuration
+# 6. CCache Configuration
 configure_ccache
 
-# 6. Build (if not skipped)
+# 7. Build (if not skipped)
 if [ "$SKIP_BUILD" = false ]; then
     log "Starting Bazel Build..."
      # ==========================================================================
@@ -227,6 +235,12 @@ if [ "$SKIP_BUILD" = false ]; then
     
     # 这些环境变量会传递给构建系统，确保内核版本信息中包含正确的时间戳
     BAZEL_TIMESTAMP_FLAGS="--action_env=KBUILD_BUILD_TIMESTAMP --action_env=SOURCE_DATE_EPOCH"
+
+    # SukiSU-Nova 在 Bazel 沙箱内通过 KSU_BUILD_REF 识别分支名（builtin）
+    if [ "$ENABLE_KSU" = true ]; then
+        export KSU_BUILD_REF=builtin
+        BAZEL_TIMESTAMP_FLAGS="$BAZEL_TIMESTAMP_FLAGS --action_env=KSU_BUILD_REF=builtin"
+    fi
 
     log "Build timestamp set to: $BUILD_TIMESTAMP"
 
@@ -353,7 +367,8 @@ echo -e "${GREEN}Build Artifacts Generated:${NC}"
 echo -e "${GREEN}========================================${NC}"
 if [ "$PACK_IMG" = true ]; then
     echo -e "  ${CYAN}Image.gz:${NC}      $OUT_DIR/Image.gz"
-    echo -e "  ${CYAN}boot.img:${NC}      $OUT_DIR/boot.img"
+    echo -e "  ${CYAN}Image.lz4:${NC}     $OUT_DIR/Image.lz4"
+    echo -e "  ${CYAN}boot-lz4.img:${NC}  $OUT_DIR/corot-sukisu-boot-lz4.img"
 fi
 if [ "$PACK_AK3" = true ]; then
     echo -e "  ${CYAN}anykernel.zip:${NC} $OUT_DIR/anykernel.zip"

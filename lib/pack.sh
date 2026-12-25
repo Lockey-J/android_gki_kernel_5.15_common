@@ -1,37 +1,35 @@
 #!/bin/bash
 # ==============================================================================
-# Packaging Module
+# Packaging Module (corot / Redmi K60 Ultra)
+#   - out/Image, out/Image.gz, out/Image.lz4（lz4 legacy，magic 02 21 4c 18）
+#   - out/corot-sukisu-boot-lz4.img（header v4 + lz4 内核 + 64MB AVB 哈希尾）
+#   - out/anykernel.zip（AnyKernel3，内含 Image.lz4）
 # ==============================================================================
 
-# Source common functions
 MODULE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$MODULE_DIR/common.sh"
 
 # Find the built kernel Image
-# ✅ UPDATED: 优先从 dist 目录查找，这是 Bazel run --dist_dir 的标准输出位置
+# 优先从 dist 目录查找，这是 Bazel run --dist_dir 的标准输出位置
 find_kernel_image() {
-    # Get script directory to find dist output
-    local script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+    local script_dir
+    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
     local dist_dir="$script_dir/out/dist"
-    
-    # First, try dist directory (Bazel run --dist_dir output)
+
     local image_path=""
     if [ -f "$dist_dir/Image" ]; then
         image_path="$dist_dir/Image"
     elif [ -f "$dist_dir/Image.gz" ]; then
         image_path="$dist_dir/Image.gz"
     fi
-    
-    # Fallback: Try workspace out directory (legacy support)
+
     if [ -z "$image_path" ]; then
         image_path=$(find "$WORKSPACE_DIR/out" -name Image 2>/dev/null | head -n 1)
     fi
-    
-    # Fallback: Try alternative locations
     if [ -z "$image_path" ]; then
         image_path=$(find "$WORKSPACE_DIR" -name Image -path "*/out/*" 2>/dev/null | head -n 1)
     fi
-    
+
     if [ -z "$image_path" ]; then
         error "Could not find built Kernel Image"
         error "Expected locations:"
@@ -41,185 +39,144 @@ find_kernel_image() {
         error "Please run the build first or ensure the build completed successfully."
         exit 1
     fi
-    
+
     echo "$image_path"
 }
 
-# Pack Image.gz and boot.img
+# 把构建出的 Image 统一转换成 corot 所需的 Image / Image.gz / Image.lz4
+prepare_corot_images() {
+    local image_path="$1"
+    local out_dir="$2"
+
+    mkdir -p "$out_dir"
+
+    log "Creating Image / Image.gz / Image.lz4 (lz4 legacy)..."
+    cp "$image_path" "$out_dir/Image"
+    gzip -c -9 "$out_dir/Image" > "$out_dir/Image.gz"
+
+    command -v lz4 >/dev/null 2>&1 || { error "缺少 lz4 命令（apt install lz4）"; exit 1; }
+    lz4 -l -12 -f "$out_dir/Image" "$out_dir/Image.lz4"
+
+    local magic
+    magic=$(od -An -tx1 -N4 "$out_dir/Image.lz4" | tr -d ' \n')
+    echo "Image.lz4 magic: $magic"
+    if [ "$magic" != "02214c18" ]; then
+        error "Image.lz4 magic 不是 lz4 legacy (02214c18): $magic"
+        exit 1
+    fi
+
+    # 回环解压校验
+    lz4 -d -f "$out_dir/Image.lz4" "$out_dir/Image.lz4.check" >/dev/null 2>&1
+    cmp "$out_dir/Image" "$out_dir/Image.lz4.check" || { error "Image.lz4 回环校验失败"; exit 1; }
+    rm -f "$out_dir/Image.lz4.check"
+
+    ls -lh "$out_dir/Image" "$out_dir/Image.gz" "$out_dir/Image.lz4"
+}
+
+# Pack Image.gz / Image.lz4 / corot-sukisu-boot-lz4.img
 pack_image_artifacts() {
-    log "Packing Image.gz and boot.img..."
-    
-    # Find kernel image
-    IMAGE_PATH=$(find_kernel_image)
-    echo "Kernel Image: $IMAGE_PATH"
-    
-    # Get kernel source root directory (parent of lib directory)
-    KERNEL_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-    OUT_DIR="$KERNEL_ROOT/out"
-    
-    # Create output directory
-    mkdir -p "$OUT_DIR"
-    log "Output directory: $OUT_DIR"
-    
-    # 1. Generate Image.gz
-    log "Creating Image.gz..."
-    cp "$IMAGE_PATH" "$OUT_DIR/Image"
-    gzip -f "$OUT_DIR/Image"
-    log "✓ Image.gz created: $OUT_DIR/Image.gz"
-    
-    # 2. Generate boot.img
-    log "Creating boot.img..."
-    BOOT_IMG="$OUT_DIR/boot.img"
-    
-    # Check if mkbootimg is available
-    if [ -f "$KERNEL_ROOT/tools/mkbootimg/mkbootimg.py" ]; then
-        log "Using local mkbootimg from tools..."
-        export PYTHONPATH="$KERNEL_ROOT/tools/mkbootimg:$PYTHONPATH"
-        MKBOOTIMG_CMD="python3 $KERNEL_ROOT/tools/mkbootimg/mkbootimg.py"
-    elif ! command -v mkbootimg &> /dev/null; then
-        warn "mkbootimg not found. Trying to use from Android build tools..."
-        # Try to find mkbootimg in common Android locations
-        if [ -f "$WORKSPACE_DIR/prebuilts/misc/linux-x86/libufdt/mkbootimg.py" ]; then
-            MKBOOTIMG_CMD="python3 $WORKSPACE_DIR/prebuilts/misc/linux-x86/libufdt/mkbootimg.py"
-        else
-            error "mkbootimg not found. Please install Android build tools or set up mkbootimg."
-            exit 1
-        fi
+    log "Packing Image.gz, Image.lz4 and corot-sukisu-boot-lz4.img..."
+
+    local image_path
+    image_path=$(find_kernel_image)
+    echo "Kernel Image: $image_path"
+
+    local kernel_root out_dir
+    kernel_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+    out_dir="$kernel_root/out"
+
+    prepare_corot_images "$image_path" "$out_dir"
+
+    # 1. 选择 mkbootimg
+    local mkbootimg_cmd
+    if [ -n "${MKBOOTIMG:-}" ] && [ -f "${MKBOOTIMG:-}" ]; then
+        mkbootimg_cmd="python3 $MKBOOTIMG"
+    elif [ -f "$kernel_root/tools/mkbootimg/mkbootimg.py" ]; then
+        export PYTHONPATH="$kernel_root/tools/mkbootimg:$PYTHONPATH"
+        mkbootimg_cmd="python3 $kernel_root/tools/mkbootimg/mkbootimg.py"
+    elif command -v mkbootimg >/dev/null 2>&1; then
+        mkbootimg_cmd="mkbootimg"
     else
-        MKBOOTIMG_CMD="mkbootimg"
+        error "mkbootimg not found. Please install Android build tools or set MKBOOTIMG."
+        exit 1
     fi
-    
-    # Extract cmdline from defconfig if available
-    # Note: For GKI, cmdline is usually provided by bootloader/vendor_boot
-    # So we should use empty cmdline or only minimal parameters
-    CMDLINE=""
-    DEFCONFIG="$KERNEL_ROOT/arch/arm64/configs/gki_defconfig"
-    CMDLINE_EXTEND=""
-    
-    if [ -f "$DEFCONFIG" ]; then
-        # Check if CMDLINE_EXTEND is enabled
-        if grep -q "^CONFIG_CMDLINE_EXTEND=y" "$DEFCONFIG"; then
-            CMDLINE_EXTEND="y"
-            log "CONFIG_CMDLINE_EXTEND=y detected - cmdline will be appended by bootloader"
-        fi
-        
-        # Extract CONFIG_CMDLINE value (remove quotes and CONFIG_CMDLINE=)
-        CMDLINE=$(grep "^CONFIG_CMDLINE=" "$DEFCONFIG" | sed 's/^CONFIG_CMDLINE="\(.*\)"$/\1/' | head -n 1)
+
+    # 2. 生成 boot 镜像（header v4，无 ramdisk，无 cmdline，与原厂 corot boot 头结构一致）
+    local boot_img="$out_dir/corot-sukisu-boot-lz4.img"
+    rm -f "$boot_img"
+    $mkbootimg_cmd --header_version 4 --kernel "$out_dir/Image.lz4" --output "$boot_img"
+
+    # 3. AVB 哈希尾（corot boot 分区 64MB + 原厂 3 个 boot prop）
+    local avb_cmd=""
+    if [ -n "${AVBTOOL:-}" ]; then
+        avb_cmd="python3 $AVBTOOL"
+    elif command -v avbtool >/dev/null 2>&1; then
+        avb_cmd="avbtool"
     fi
-    
-    # For GKI, if CMDLINE_EXTEND is enabled, use empty cmdline (bootloader will append)
-    # Otherwise, use cmdline from defconfig
-    if [ "$CMDLINE_EXTEND" = "y" ]; then
-        CMDLINE=""
-        log "Using empty cmdline (CMDLINE_EXTEND=y - bootloader will provide full cmdline)"
-    elif [ -z "$CMDLINE" ]; then
-        # Use empty cmdline for GKI (safer - let bootloader handle it)
-        CMDLINE=""
-        log "Using empty cmdline (GKI standard - bootloader/vendor_boot provides cmdline)"
-    else
-        log "Using cmdline from defconfig: $CMDLINE"
+    if [ -z "$avb_cmd" ] || [ -z "${BOOT_SIGN_KEY:-}" ] || [ ! -f "${BOOT_SIGN_KEY:-}" ]; then
+        error "缺少 avbtool（AVBTOOL / PATH）或签名密钥（BOOT_SIGN_KEY），无法生成可刷入的 AVB 哈希尾"
+        exit 1
     fi
-    
-    # Create boot.img with header version 4 (GKI Android 13)
-    # GKI boot images typically use:
-    # - base: 0x00000000 (ARM64 standard)
-    # - pagesize: 4096 (standard for most devices)
-    # - cmdline: from defconfig
-    log "Creating boot.img with cmdline: $CMDLINE"
-    $MKBOOTIMG_CMD \
-        --kernel "$IMAGE_PATH" \
-        --header_version 4 \
-        --pagesize 4096 \
-        --base 0x00000000 \
-        --cmdline "$CMDLINE" \
-        --output "$BOOT_IMG"
-    
-    # Add AVB hash footer if avbtool is available
-    if command -v avbtool &> /dev/null; then
-        log "Adding AVB hash footer..."
-        IMAGE_SIZE=$(stat -c%s "$BOOT_IMG")
-        PADDING=$((2 * 1024 * 1024))  # 2MB
-        PARTITION_SIZE=$((IMAGE_SIZE + PADDING))
-        avbtool add_hash_footer \
-            --image "$BOOT_IMG" \
-            --partition_name boot \
-            --partition_size "$PARTITION_SIZE"
-        log "✓ AVB footer added"
-    else
-        warn "avbtool not found. boot.img created without AVB footer."
-    fi
-    
-    log "✓ boot.img created: $BOOT_IMG"
+    log "Adding AVB hash footer (partition_size=$BOOT_PARTITION_SIZE, algorithm=$BOOT_AVB_ALGORITHM)..."
+    $avb_cmd add_hash_footer \
+        --partition_name boot \
+        --partition_size "$BOOT_PARTITION_SIZE" \
+        --image "$boot_img" \
+        --algorithm "$BOOT_AVB_ALGORITHM" \
+        --key "$BOOT_SIGN_KEY" \
+        --prop "com.android.build.boot.os_version:${BOOT_OS_VERSION}" \
+        --prop "com.android.build.boot.fingerprint:${BOOT_FINGERPRINT}" \
+        --prop "com.android.build.boot.security_patch:${BOOT_SECURITY_PATCH}"
+
+    $avb_cmd info_image --image "$boot_img" | head -25 || true
+    ls -lh "$boot_img"
+    log "✓ boot image created: $boot_img"
 }
 
 # Pack anykernel.zip
 pack_anykernel() {
     log "Packing anykernel.zip..."
-    
-    # Find kernel image
-    IMAGE_PATH=$(find_kernel_image)
-    
-    # Get kernel source root directory (parent of lib directory)
-    KERNEL_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-    OUT_DIR="$KERNEL_ROOT/out"
-    
-    # Create output directory
-    mkdir -p "$OUT_DIR"
-    
-    # Template path
-    AK3_TEMPLATE="$KERNEL_ROOT/anykernel_template"
-    
-    ANYKERNEL_DIR="$OUT_DIR/anykernel_tmp"
-    rm -rf "$ANYKERNEL_DIR"
-    
-    if [ -d "$AK3_TEMPLATE" ]; then
-        log "Using AnyKernel3 template from $AK3_TEMPLATE"
-        cp -r "$AK3_TEMPLATE" "$ANYKERNEL_DIR"
-        
-        # 复制新编译的内核镜像
-        log "Updating kernel Image in template..."
-        cp "$IMAGE_PATH" "$ANYKERNEL_DIR/Image"
-        
-        # 更新 anykernel.sh 属性
-        log "Updating anykernel.sh properties..."
-        ANYKERNEL_BUILD_DATE=$(date +%Y-%m-%d)
-        sed -i "s/kernel.string=.*/kernel.string=Serein GKI Kernel for Xiaomi 13/" "$ANYKERNEL_DIR/anykernel.sh"
-        sed -i "s/device.name1=.*/device.name1=fuxi/" "$ANYKERNEL_DIR/anykernel.sh"
-        sed -i "s/device.name2=.*/device.name2=xiaomi13/" "$ANYKERNEL_DIR/anykernel.sh"
-        # 确保 build.date 存在或更新 (如果模板里有这个字段的话)
-        if grep -q "build.date=" "$ANYKERNEL_DIR/anykernel.sh"; then
-            sed -i "s/build.date=.*/build.date=$ANYKERNEL_BUILD_DATE/" "$ANYKERNEL_DIR/anykernel.sh"
-        fi
-    else
-        warn "Template not found at $AK3_TEMPLATE, falling back to basic generation"
-        mkdir -p "$ANYKERNEL_DIR/META-INF/com/google/android"
-        
-        # Create a simple update-binary if template is missing
-        cat > "$ANYKERNEL_DIR/META-INF/com/google/android/update-binary" <<'EOF'
-#!/sbin/sh
-# Simple fallback update-binary
-OUTFD=$2
-ZIPFILE=$3
-ui_print() { echo "ui_print $1" >&$OUTFD; echo "ui_print " >&$OUTFD; }
-ui_print "****************************************"
-ui_print "*   Serein Kernel Fallback Installer   *"
-ui_print "****************************************"
-ui_print "Template not found, using basic installer"
-exit 0
-EOF
-        chmod +x "$ANYKERNEL_DIR/META-INF/com/google/android/update-binary"
-        cp "$IMAGE_PATH" "$ANYKERNEL_DIR/Image"
+
+    local image_path
+    image_path=$(find_kernel_image)
+
+    local kernel_root out_dir
+    kernel_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+    out_dir="$kernel_root/out"
+    mkdir -p "$out_dir"
+
+    # 单独执行 --ak3 时可能还没有 Image.lz4，这里补生成
+    if [ ! -f "$out_dir/Image.lz4" ] || [ ! -f "$out_dir/Image.gz" ]; then
+        prepare_corot_images "$image_path" "$out_dir"
     fi
 
-    # 创建 anykernel.zip
+    local ak3_template="$kernel_root/anykernel_template"
+    local anykernel_dir="$out_dir/anykernel_tmp"
+    rm -rf "$anykernel_dir"
+
+    if [ ! -d "$ak3_template" ]; then
+        error "AnyKernel3 模板目录不存在：$ak3_template"
+        exit 1
+    fi
+    cp -r "$ak3_template" "$anykernel_dir"
+
+    # 模板中的 Image 是占位文件，替换为 corot 原厂同款 lz4 内核
+    rm -f "$anykernel_dir/Image"
+    cp "$out_dir/Image.lz4" "$anykernel_dir/Image.lz4"
+
+    # 校验 anykernel.sh 关键字段（corot 专用）
+    grep -q '^block=boot$' "$anykernel_dir/anykernel.sh" || { error "anykernel.sh block 异常"; exit 1; }
+    grep -q '^patch_vbmeta_flag=1$' "$anykernel_dir/anykernel.sh" || { error "anykernel.sh patch_vbmeta_flag 异常"; exit 1; }
+    grep -q '^device.name1=corot$' "$anykernel_dir/anykernel.sh" || { error "anykernel.sh device.name1 异常"; exit 1; }
+    grep -q '^do.devicecheck=1$' "$anykernel_dir/anykernel.sh" || { error "anykernel.sh do.devicecheck 异常"; exit 1; }
+
     log "Creating anykernel.zip..."
-    cd "$ANYKERNEL_DIR"
-    zip -r "$OUT_DIR/anykernel.zip" . > /dev/null
-    cd "$KERNEL_ROOT"
-    rm -rf "$ANYKERNEL_DIR"
+    rm -f "$out_dir/anykernel.zip"
+    cd "$anykernel_dir"
+    zip -r "$out_dir/anykernel.zip" . > /dev/null
+    cd "$kernel_root"
+    rm -rf "$anykernel_dir"
 
-    log "✓ anykernel.zip created: $OUT_DIR/anykernel.zip"
+    ls -lh "$out_dir/anykernel.zip"
+    log "✓ anykernel.zip created: $out_dir/anykernel.zip"
 }
-
-
-

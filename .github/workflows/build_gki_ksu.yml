@@ -1,25 +1,46 @@
-name: Build GKI with KernelSU
+name: Build corot GKI (SukiSU-Nova + SUSFS v2.4.0 + NoMount)
 
 on:
-  schedule:
-    - cron: '0 0 * * *'
   workflow_dispatch:
+    inputs:
+      make_release:
+        description: "Create GitHub Release with boot-lz4.img + AnyKernel3.zip"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  # SukiSU-Nova（builtin，版本号 35203 = 30000 + 4207 + 996）
+  SUKISU_REPO: https://git.nya.shirkneko.top:20003/shirkneko/SukiSU.git
+  SUKISU_BRANCH: builtin
+  SUKISU_COMMIT: c776d8abddc2e67a4cfed5f2b6acff0f6869ada1
+  SUKISU_MAIN_COMMITS: "4207"
+  # SUSFS v2.4.0（inline hooks，gki-android13-5.15）
+  SUSFS_REPO: https://gitlab.com/simonpunk/susfs4ksu.git
+  SUSFS_BRANCH: gki-android13-5.15
+  SUSFS_COMMIT: 50603784323cff57fac4bd751429c6b7b88b83dd
+  # NoMount：留空则在构建时自动解析 maxsteeel/nomount master 最新 commit
+  NOMOUNT_COMMIT: ""
+  # corot 原厂 boot 分区 64MB
+  BOOT_PARTITION_SIZE: "67108864"
+  # corot 原厂 boot AVB 属性（与 MIUI 14.0.14 原厂 boot.img 保持一致）
+  BOOT_FINGERPRINT: "Xiaomi/hal_mgvi_64_armv82_mt6985_cn/hal_mgvi_64_armv82_mt6985_cn:13/TP1A.220624.014/V14.0.14.0.TMLCNXM:user/release-keys"
+  BOOT_SECURITY_PATCH: "2023-10-01"
 
 jobs:
   build:
+    name: Build corot GKI kernel
     runs-on: ubuntu-latest
     timeout-minutes: 360  # 6 hours timeout for kernel build
-
-    permissions:
-      contents: read
-      actions: read
 
     steps:
     - name: Checkout Source
       uses: actions/checkout@v4
       with:
         path: android_gki_kernel_5.15_common
-        submodules: recursive
 
     - name: Free Disk Space
       run: |
@@ -35,7 +56,6 @@ jobs:
     - name: Setup Swap
       run: |
         echo "Setting up swap space..."
-        # Remove existing swapfile if it exists to avoid "Text file busy" error
         sudo swapoff /swapfile || true
         sudo rm -f /swapfile
         sudo fallocate -l 8G /swapfile
@@ -51,7 +71,8 @@ jobs:
         sudo apt-get update
         sudo apt-get install -y git zip unzip curl wget python3 bc rsync schedtool \
           cpio ncurses-dev libxml2-utils inetutils-ping build-essential python3-pip \
-          flex bison libssl-dev libelf-dev python3-venv lm-sensors
+          flex bison libssl-dev libelf-dev python3-venv lm-sensors \
+          lz4 patch xz-utils zstd dwarves openssl
 
         # Install mkbootimg from AOSP source
         git clone https://android.googlesource.com/platform/system/tools/mkbootimg
@@ -66,9 +87,22 @@ jobs:
         chmod a+rx ~/.bin/repo
         echo "$HOME/.bin" >> $GITHUB_PATH
 
+    - name: Install Boot Tools (avbtool + RSA key)
+      run: |
+        echo "Installing avbtool and generating AVB RSA2048 signing key..."
+        mkdir -p "$GITHUB_WORKSPACE/boottools"
+        curl -fsSL "https://android.googlesource.com/platform/external/avb/+/refs/heads/main/avbtool.py?format=TEXT" \
+          | base64 -d > "$GITHUB_WORKSPACE/boottools/avbtool.py"
+        chmod +x "$GITHUB_WORKSPACE/boottools/avbtool.py"
+        openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 \
+          > "$GITHUB_WORKSPACE/boottools/boot_sign_key.pem" 2>/dev/null
+        python3 "$GITHUB_WORKSPACE/boottools/avbtool.py" version
+        echo "AVBTOOL=$GITHUB_WORKSPACE/boottools/avbtool.py" >> $GITHUB_ENV
+        echo "BOOT_SIGN_KEY=$GITHUB_WORKSPACE/boottools/boot_sign_key.pem" >> $GITHUB_ENV
+        lz4 --version
+
     - name: Prepare Workspace Directory
       run: |
-        # 创建 workspace 目录结构，以便缓存能正确恢复
         mkdir -p gki_build_workspace/prebuilts/clang/host/linux-x86
         mkdir -p gki_build_workspace/.repo
         mkdir -p gki_build_workspace/build
@@ -86,19 +120,76 @@ jobs:
         restore-keys: |
           ${{ runner.os }}-repo-sync-
 
-    - name: Run Build Script (with KernelSU)
+    - name: Run Build Script (SukiSU-Nova + SUSFS v2.4.0 + NoMount)
       run: |
         cd android_gki_kernel_5.15_common
         chmod +x build_gki.sh
-        # 运行构建脚本，启用 KernelSU 支持
         # 设置 Bazel 资源限制以防止 OOM
         export BAZEL_FLAGS="--local_ram_resources=10240 --local_cpu_resources=4"
-        ./build_gki.sh --ksu
+        set -o pipefail
+        ./build_gki.sh --ksu 2>&1 | tee "$GITHUB_WORKSPACE/build_ci.log"
+
+    - name: Verify Artifacts and Config
+      run: |
+        set -e
+        echo "=== artifacts ==="
+        ls -lh android_gki_kernel_5.15_common/out/
+        echo "=== Image.lz4 magic (expect 02214c18) ==="
+        MAGIC=$(od -An -tx1 -N4 android_gki_kernel_5.15_common/out/Image.lz4 | tr -d ' \n')
+        echo "magic=$MAGIC"
+        [ "$MAGIC" = "02214c18" ] || { echo "::error::lz4 magic mismatch: $MAGIC"; exit 1; }
+        echo "=== kernel version ==="
+        strings android_gki_kernel_5.15_common/out/Image | grep -m1 -E "^Linux version [0-9]" || true
+        echo "=== SukiSU-Nova version ==="
+        grep -aE "SukiSU version: [0-9]+" build_ci.log | tail -3 || true
+        grep -aq "version: 35203" build_ci.log || { echo "::error::SukiSU version is not 35203"; exit 1; }
+        echo "=== NoMount commit ==="
+        cat nomount_commit.txt || true
+        echo "=== kernel config gate ==="
+        CFG=$(find android_gki_kernel_5.15_common/out/dist -maxdepth 2 -type f \( -name 'config' -o -name '*.config' \) 2>/dev/null | head -1)
+        echo "config file: ${CFG:-<not found>}"
+        if [ -n "$CFG" ]; then
+          for c in KSU KSU_SUSFS KSU_SUSFS_INLINE_HOOK NOMOUNT; do
+            grep -q "^CONFIG_${c}=y" "$CFG" || { echo "::error::missing CONFIG_${c}=y"; exit 1; }
+          done
+          if grep -q "^CONFIG_TCP_CONG_BBR3=" "$CFG"; then echo "::error::BBRv3 must not be enabled"; exit 1; fi
+          if grep -q "^CONFIG_IP_SET=" "$CFG"; then echo "::error::IPSet must not be enabled"; exit 1; fi
+          echo "config gate OK"
+        else
+          echo "::warning::未找到构建产出的 config 文件，跳过配置门禁"
+        fi
 
     - name: Upload Kernel Artifacts
       uses: actions/upload-artifact@v4
       with:
-        name: GKI-Kernel-5.15-KernelSU
+        name: corot-sukisu-susfs-nomount
         path: |
-          android_gki_kernel_5.15_common/out/*
+          android_gki_kernel_5.15_common/out/corot-sukisu-boot-lz4.img
+          android_gki_kernel_5.15_common/out/anykernel.zip
+          android_gki_kernel_5.15_common/out/Image.gz
+          android_gki_kernel_5.15_common/out/Image.lz4
+          build_ci.log
+          nomount_commit.txt
         retention-days: 30
+
+    - name: Upload Failure Logs
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: corot-build-failure-logs
+        path: |
+          build_ci.log
+          android_gki_kernel_5.15_common/**/*.rej
+        if-no-files-found: ignore
+
+    - name: Create GitHub Release
+      if: ${{ success() && inputs.make_release }}
+      run: |
+        TAG="corot-sukisu-susfs-nomount-$(TZ=Asia/Shanghai date +%Y%m%d-%H%M)"
+        gh release create "$TAG" \
+          android_gki_kernel_5.15_common/out/corot-sukisu-boot-lz4.img \
+          android_gki_kernel_5.15_common/out/anykernel.zip \
+          --title "corot GKI + SukiSU-Nova + SUSFS v2.4.0 + NoMount $(TZ=Asia/Shanghai date +%Y%m%d)" \
+          --notes "Kernel: GKI android13-5.15 (5.15.209) + SukiSU-Nova 35203 (builtin) + SUSFS v2.4.0 (inline hooks) + NoMount (commit $(cat nomount_commit.txt 2>/dev/null || echo unknown)). Disabled: network enhance (BBRv3/IPSet/Qdisc/CIFS), ZRAM/LZ4KD. Assets: corot-sukisu-boot-lz4.img (header v4 + lz4 legacy kernel + 64MB AVB hash footer + stock boot props), anykernel.zip (AnyKernel3, Image.lz4, patch_vbmeta_flag=1)."
+      env:
+        GH_TOKEN: ${{ github.token }}

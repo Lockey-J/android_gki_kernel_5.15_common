@@ -1,132 +1,102 @@
 #!/bin/bash
 # ==============================================================================
-# KernelSU Setup Module
+# SukiSU-Nova (builtin) Setup Module
+#   - 固定提交：$SUKISU_COMMIT（builtin 分支），版本号固定 35203
+#   - 以驱动内置形态接入内核树：drivers/kernelsu -> ../KernelSU/kernel
+#   - SukiSU-Nova 原生内置 SUSFS 支持，驱动侧不需要额外补丁
 # ==============================================================================
 
-# Source common functions
 MODULE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$MODULE_DIR/common.sh"
 
-# Setup KernelSU
 setup_kernelsu() {
-    log "Setting up KernelSU..."
-    
+    log "Setting up SukiSU-Nova (builtin, pinned $SUKISU_COMMIT)..."
+
     cd "$KERNEL_SRC"
-    
-    # Clean up any previous failed installation
-    if [ -d "KernelSU" ]; then
-        log "Removing existing KernelSU directory..."
-        rm -rf "KernelSU"
-    fi
-    if [ -L "drivers/kernelsu" ]; then
-        log "Removing existing kernelsu symlink..."
-        rm -f "drivers/kernelsu"
-    fi
-    
-    # Run the official setup script WITHOUT arguments
-    # This will checkout the latest tag (stable release)
-    # Passing 'main' can cause issues if repo is already on main branch
-    log "Running official KernelSU setup script..."
-    curl -LSs "https://raw.githubusercontent.com/tiann/KernelSU/main/kernel/setup.sh" | bash -s
-    
-    # Switch to latest main branch instead of tag
-    if [ -d "KernelSU" ]; then
-        log "Switching KernelSU to latest main branch..."
-        cd KernelSU
-        git fetch origin main
-        git checkout origin/main
-        CURRENT_COMMIT=$(git rev-parse --short HEAD)
-        log "✓ KernelSU now at main branch: $CURRENT_COMMIT"
-        cd ..
-    fi
-    
-    # Verify installation
-    if [ -d "KernelSU" ] && [ -d "KernelSU/kernel" ]; then
-        log "KernelSU directory found."
-        
-        # Fix: Hardcode KernelSU version for Bazel build
-        # Bazel runs in a sandbox and cannot access .git directory to determine version
-        cd KernelSU
-        
-        # Get version from git
-        if git rev-parse --is-inside-work-tree > /dev/null 2>&1; then
-            # Fetch full history for accurate version calculation
-            git fetch --unshallow 2>/dev/null || true
-            
-            # Calculate version code (Integer) for KernelSU
-            # KernelSU versioning: 30000 + commit count
-            COMMIT_COUNT=$(git rev-list --count HEAD 2>/dev/null || echo "1")
-            KSU_VERSION=$((COMMIT_COUNT + 30000))
-            KSU_GIT_VERSION=$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")
-        else
-            # Fallback if not a git repo
-            KSU_VERSION=30000
-            KSU_GIT_VERSION="unknown"
-        fi
-        
-        log "Injecting KernelSU Version: $KSU_VERSION, Git Version: $KSU_GIT_VERSION"
-        
-        # Modify kernel/Kbuild to hardcode the version
-        if [ -f "kernel/Kbuild" ]; then
-            # Replace the fallback version with our calculated version
-            sed -i "s/ccflags-y += -DKSU_VERSION=.*/ccflags-y += -DKSU_VERSION=$KSU_VERSION/" kernel/Kbuild
-            
-            # Also inject KSU_GIT_VERSION if not present or replace it
-            if grep -q "DKSU_GIT_VERSION" kernel/Kbuild; then
-                sed -i "s/ccflags-y += -DKSU_GIT_VERSION=.*/ccflags-y += -DKSU_GIT_VERSION=\\\\\"$KSU_GIT_VERSION\\\\\"/" kernel/Kbuild
-            else
-                echo "ccflags-y += -DKSU_GIT_VERSION=\\\"$KSU_GIT_VERSION\\\"" >> kernel/Kbuild
-            fi
 
-            # Debug: Show the grep result to verify
-            log "Verifying KernelSU/kernel/Kbuild patch:"
-            grep "DKSU_VERSION=$KSU_VERSION" kernel/Kbuild || warn "Patch might have failed!"
-            
-            log "✓ Patched KernelSU/kernel/Kbuild with version"
-        else
-            warn "KernelSU/kernel/Kbuild not found. Version might be incorrect."
-        fi
+    # 清理上次构建残留
+    rm -rf KernelSU drivers/kernelsu
 
-        # Modify Kbuild (root) to hardcode the git version
-        if [ -f "Kbuild" ]; then
-             # Remove the check for KSU_GIT_VERSION if it exists (it causes the error)
-             # The error "KSU_GIT_VERSION not defined" usually comes from a check like:
-             # ifndef KSU_GIT_VERSION
-             # $(error ...)
-             # endif
-             # We can try to comment out the error or define the variable.
-             
-             # Inject the variable at the top
-             sed -i "1iKSU_GIT_VERSION := $KSU_GIT_VERSION" Kbuild
-             sed -i "1iKSU_VERSION := $KSU_VERSION" Kbuild
-             
-             # Also try to replace ccflags if they exist
-             if grep -q "DKSU_GIT_VERSION" Kbuild; then
-                sed -i "s/ccflags-y += -DKSU_GIT_VERSION=.*/ccflags-y += -DKSU_GIT_VERSION=\\\\\"$KSU_GIT_VERSION\\\\\"/" Kbuild
-             else
-                echo "ccflags-y += -DKSU_GIT_VERSION=\\\"$KSU_GIT_VERSION\\\"" >> Kbuild
-             fi
-             
-             log "✓ Patched KernelSU/Kbuild with version"
-        fi
-        
-        cd ..
-        
-        # Verify the symlink and Kconfig exist
-        if [ ! -L "drivers/kernelsu" ]; then
-            error "drivers/kernelsu symlink not created!"
+    log "Cloning SukiSU-Nova from $SUKISU_REPO ($SUKISU_BRANCH)..."
+    git clone --depth 1 --single-branch --no-tags --filter=blob:none --sparse \
+        -b "$SUKISU_BRANCH" "$SUKISU_REPO" KernelSU
+    cd KernelSU
+    git sparse-checkout set kernel uapi
+
+    if [ "$(git rev-parse HEAD)" != "$SUKISU_COMMIT" ]; then
+        echo "HEAD $(git rev-parse HEAD) != pinned $SUKISU_COMMIT, fetching pinned commit..."
+        if git fetch --depth 1 origin "$SUKISU_COMMIT" 2>/dev/null; then
+            git checkout -q FETCH_HEAD
+        else
+            error "无法拉取固定提交 $SUKISU_COMMIT（SukiSU-Nova 版本将不可控）"
             exit 1
         fi
-        if [ ! -f "drivers/kernelsu/Kconfig" ]; then
-            error "drivers/kernelsu/Kconfig not found!"
-            ls -la drivers/kernelsu/ 2>/dev/null || true
-            exit 1
-        fi
-        
-        log "✓ KernelSU setup complete."
-    else
-        error "KernelSU setup failed - directory or kernel subdirectory not found."
-        ls -la KernelSU/ 2>/dev/null || true
+    fi
+    if [ "$(git rev-parse HEAD)" != "$SUKISU_COMMIT" ]; then
+        error "SukiSU-Nova 提交不符：$(git rev-parse HEAD) != $SUKISU_COMMIT"
         exit 1
     fi
+
+    test -f kernel/Kbuild
+    test -f kernel/Kconfig
+    test -f kernel/kbuild-config/version.mk
+
+    # 固定版本号为 35203 = 30000 + RELEASE_COMMITS + 996
+    # 同时去掉 fetch --unshallow（Bazel 沙箱内无 .git/网络，避免构建期访问）
+    sed -i '/fetch --unshallow/d' kernel/kbuild-config/version.mk
+    sed -i -E "s|^RELEASE_COMMITS[[:space:]]*:=.*|RELEASE_COMMITS := ${SUKISU_MAIN_COMMITS}|" kernel/kbuild-config/version.mk
+    sed -i -E "s|^KSU_RELEASE_VER[[:space:]]*:=.*|KSU_RELEASE_VER := 3.0.0|" kernel/kbuild-config/version.mk
+    grep -nE "^VERSION_BASE|^VERSION_OFFSET|^RELEASE_COMMITS|^KSU_RELEASE_VER" kernel/kbuild-config/version.mk
+
+    # 校验版本计算：30000 + 4207 + 996 = 35203
+    local base offset commits
+    base=$(grep -E '^VERSION_BASE' kernel/kbuild-config/version.mk | awk '{print $3}')
+    offset=$(grep -E '^VERSION_OFFSET' kernel/kbuild-config/version.mk | awk '{print $3}')
+    commits=$(grep -E '^RELEASE_COMMITS' kernel/kbuild-config/version.mk | awk '{print $3}')
+    if [ $((base + offset + commits)) -ne 35203 ]; then
+        error "SukiSU-Nova 版本计算异常：$base + $offset + $commits != 35203"
+        exit 1
+    fi
+
+    # 校验 SukiSU-Nova Kconfig 内置 SUSFS 开关（配置脚本会逐项写入 gki_defconfig）
+    for opt in KSU_SUSFS KSU_SUSFS_INLINE_HOOK KSU_SUSFS_SUS_PATH KSU_SUSFS_SUS_MOUNT \
+        KSU_SUSFS_SUS_KSTAT KSU_SUSFS_SPOOF_UNAME KSU_SUSFS_ENABLE_LOG \
+        KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
+        KSU_SUSFS_OPEN_REDIRECT KSU_SUSFS_SUS_MAP; do
+        if ! grep -qE "^[[:space:]]*config[[:space:]]+${opt}([[:space:]]|$)" kernel/Kconfig; then
+            error "SukiSU-Nova kernel/Kconfig 缺少 config $opt（提交可能不匹配）"
+            exit 1
+        fi
+    done
+
+    cd "$KERNEL_SRC"
+
+    # 以 symlink 形式挂进内核树（Bazel 源树内为相对路径符号链接）
+    local rel
+    rel="$(realpath --relative-to=drivers KernelSU/kernel)"
+    ln -sfn "$rel" drivers/kernelsu
+    if ! grep -q 'kernelsu' drivers/Makefile; then
+        printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+    fi
+    if ! grep -q 'source "drivers/kernelsu/Kconfig"' drivers/Kconfig; then
+        awk '
+          { a[NR]=$0 }
+          END {
+            last=0
+            for (i=1; i<=NR; i++) if (a[i] ~ /^endmenu[[:space:]]*$/) last=i
+            for (i=1; i<=NR; i++) {
+              if (i==last) print "source \"drivers/kernelsu/Kconfig\""
+              print a[i]
+            }
+          }' drivers/Kconfig > drivers/Kconfig.tmp && mv drivers/Kconfig.tmp drivers/Kconfig
+    fi
+
+    if [ ! -L drivers/kernelsu ]; then error "drivers/kernelsu 符号链接创建失败"; exit 1; fi
+    if [ ! -f drivers/kernelsu/Kconfig ]; then error "drivers/kernelsu/Kconfig 不存在"; exit 1; fi
+    grep -n 'kernelsu' drivers/Makefile drivers/Kconfig
+
+    # 供 SukiSU version.mk 在 Bazel 沙箱内确定分支显示名
+    export KSU_BUILD_REF=builtin
+
+    log "✓ SukiSU-Nova (35203, builtin) setup complete."
 }
