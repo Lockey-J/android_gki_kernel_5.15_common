@@ -121,6 +121,7 @@ jobs:
           ${{ runner.os }}-repo-sync-
 
     - name: Run Build Script (SukiSU-Nova + SUSFS v2.4.0 + NoMount)
+      timeout-minutes: 180
       run: |
         cd android_gki_kernel_5.15_common
         chmod +x build_gki.sh
@@ -166,9 +167,13 @@ jobs:
         CFG=$(find android_gki_kernel_5.15_common/out/dist -maxdepth 2 -type f \( -name 'config' -o -name '*.config' \) 2>/dev/null | head -1)
         echo "config file: ${CFG:-<not found>}"
         if [ -n "$CFG" ]; then
-          for c in KSU KSU_SUSFS KSU_SUSFS_INLINE_HOOK NOMOUNT; do
+          for c in KSU KSU_SUSFS KSU_SUSFS_INLINE_HOOK KSU_SUSFS_SUS_PATH KSU_SUSFS_SUS_MOUNT \
+            KSU_SUSFS_SUS_KSTAT KSU_SUSFS_SPOOF_UNAME KSU_SUSFS_ENABLE_LOG \
+            KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
+            KSU_SUSFS_OPEN_REDIRECT KSU_SUSFS_SUS_MAP NOMOUNT KALLSYMS_ALL; do
             grep -q "^CONFIG_${c}=y" "$CFG" || { echo "::error::missing CONFIG_${c}=y"; exit 1; }
           done
+          if grep -q "^CONFIG_KPM=y" "$CFG"; then echo "::error::KPM must be disabled"; exit 1; fi
           if grep -q "^CONFIG_TCP_CONG_BBR3=" "$CFG"; then echo "::error::BBRv3 must not be enabled"; exit 1; fi
           if grep -q "^CONFIG_IP_SET=" "$CFG"; then echo "::error::IPSet must not be enabled"; exit 1; fi
           echo "config gate OK"

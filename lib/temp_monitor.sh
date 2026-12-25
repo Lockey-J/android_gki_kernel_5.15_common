@@ -70,7 +70,7 @@ start_temp_monitor() {
             
             sleep "$TEMP_CHECK_INTERVAL"
         done
-    ) &
+    ) </dev/null >/dev/null 2>&1 &
     TEMP_MONITOR_PID=$!
     echo "$TEMP_MONITOR_PID" > /tmp/temp_monitor.pid
 }

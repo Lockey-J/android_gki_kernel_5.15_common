@@ -5,25 +5,52 @@
 #         + SukiSU-Nova (builtin, 35203)
 #         + SUSFS v2.4.0 (inline hooks)
 #         + NoMount (latest)
-#   不启用：网络增强（BBRv3 / IPSet / Qdisc / CIFS）、ZRAM / LZ4KD
-#   （保持 GKI 原生 defconfig 默认值，不添加任何补丁或额外开关）
+#   关闭：KPM、网络增强（BBRv3 / IPSet / Qdisc / CIFS）、ZRAM 改造 / LZ4KD
+#
+#   重要（Kleaf savedefconfig 校验规则）：
+#   Kleaf 构建时会对 gki_defconfig 做 savedefconfig 一致性校验，只接受
+#   「与 Kconfig 默认值不同、且按 Kconfig 菜单顺序排列」的配置项。因此：
+#     - CONFIG_KSU=y            → Kconfig 默认 y，不能写入 defconfig
+#     - CONFIG_KSU_SUSFS_*=y    → KSU_SUSFS=y 时默认 y，不能写入 defconfig
+#     - CONFIG_NOMOUNT=y        → Kconfig 默认 y，不能写入 defconfig
+#   这些项由 Kconfig 默认值自动启用，由工作流 Verify 步骤在产物 config 中逐项校验。
+#   本脚本只显式写入：
+#     - CONFIG_KSU_SUSFS=y      → 默认 n，必须显式打开
+#     - # CONFIG_KPM is not set → 默认 y，必须显式关闭（否则 KPM 被启用，
+#       且 KPM select KALLSYMS_ALL 会使 defconfig 中的 CONFIG_KALLSYMS_ALL=y
+#       被 savedefconfig 省略，触发校验失败）
 # ==============================================================================
 
 MODULE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$MODULE_DIR/common.sh"
 
-# 写入/覆盖 gki_defconfig 中的单行配置
-# Bazel(Kleaf) 构建只读取 arch/arm64/configs/gki_defconfig，不使用 .config
-set_defconfig() {
-    local key="$1" val="$2"
+# 在 gki_defconfig 的锚点行之前插入配置块（保持 Kconfig 菜单顺序，幂等）
+insert_defconfig_before() {
+    local anchor="$1"
+    local block="$2"
     local defconfig="$KERNEL_SRC/arch/arm64/configs/gki_defconfig"
-    if grep -qE "^${key}=" "$defconfig"; then
-        sed -i "s|^${key}=.*|${key}=${val}|" "$defconfig"
-    elif grep -qE "^# ${key} is not set" "$defconfig"; then
-        sed -i "s|^# ${key} is not set|${key}=${val}|" "$defconfig"
-    else
-        printf '%s=%s\n' "$key" "$val" >> "$defconfig"
+
+    # 先删除同名的已有配置行（无论 =y/m/n 或 is not set），避免重复
+    while IFS= read -r line; do
+        [ -z "$line" ] && continue
+        local key
+        key="$(printf '%s' "$line" | sed -E 's/^# (CONFIG_[A-Za-z0-9_]+) is not set$/\1/; s/^(CONFIG_[A-Za-z0-9_]+)=.*$/\1/')"
+        if [ -n "$key" ] && printf '%s' "$key" | grep -q '^CONFIG_'; then
+            sed -i -E "/^(${key}=|# ${key} is not set$)/d" "$defconfig"
+        fi
+    done <<< "$block"
+
+    if ! grep -qxF "$anchor" "$defconfig"; then
+        warn "gki_defconfig 未找到锚点行 '$anchor'，改为追加配置块（可能导致 savedefconfig 校验失败）"
+        printf '%s\n' "$block" >> "$defconfig"
+        return
     fi
+
+    awk -v anchor="$anchor" -v block="$block" '
+        BEGIN { n = split(block, lines, "\n") }
+        $0 == anchor && !done { for (i = 1; i <= n; i++) print lines[i]; done = 1 }
+        { print }
+    ' "$defconfig" > "$defconfig.tmp" && mv "$defconfig.tmp" "$defconfig"
 }
 
 # Apply all configuration fixes
@@ -31,31 +58,24 @@ apply_config_fixes() {
     log "Applying kernel configuration fixes..."
 
     local GKI_DEFCONFIG="$KERNEL_SRC/arch/arm64/configs/gki_defconfig"
+    test -f "$GKI_DEFCONFIG" || { error "gki_defconfig 不存在：$GKI_DEFCONFIG"; exit 1; }
 
-    # TMPFS_XATTR：SUSFS/NoMount/KSU 挂载元数据需要
-    if ! grep -q '^CONFIG_TMPFS_XATTR=y' "$GKI_DEFCONFIG"; then
-        log "Enabling TMPFS_XATTR..."
-        sed -i '/^CONFIG_TMPFS=y$/a CONFIG_TMPFS_XATTR=y' "$GKI_DEFCONFIG"
-        log "Added CONFIG_TMPFS_XATTR=y"
+    # ---- 显式配置项（按 Kconfig 菜单顺序：drivers/KernelSU 末尾 → 紧邻 fs 之前）----
+    # Kconfig 顺序：KernelSU 菜单内 config KPM 在 menu "KernelSU - SUSFS" 之前
+    local block=""
+    if grep -qsE '^[[:space:]]*config[[:space:]]+KPM([[:space:]]|$)' "$KERNEL_SRC/KernelSU/kernel/Kconfig"; then
+        block="# CONFIG_KPM is not set"$'\n'"CONFIG_KSU_SUSFS=y"
+    else
+        warn "SukiSU-Nova Kconfig 中未找到 config KPM，跳过 KPM 关闭项"
+        block="CONFIG_KSU_SUSFS=y"
     fi
+    log "Enabling CONFIG_KSU_SUSFS=y (+ disabling KPM) at canonical position in gki_defconfig..."
+    insert_defconfig_before "CONFIG_EXT4_FS=y" "$block"
 
-    # ---- SukiSU-Nova (builtin) + SUSFS v2.4.0 (inline hooks) + NoMount ----
-    log "Enabling SukiSU-Nova + SUSFS v2.4.0 (inline hooks) + NoMount in gki_defconfig..."
-    for opt in KSU KSU_SUSFS KSU_SUSFS_INLINE_HOOK KSU_SUSFS_SUS_PATH KSU_SUSFS_SUS_MOUNT \
-        KSU_SUSFS_SUS_KSTAT KSU_SUSFS_SPOOF_UNAME KSU_SUSFS_ENABLE_LOG \
-        KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
-        KSU_SUSFS_OPEN_REDIRECT KSU_SUSFS_SUS_MAP NOMOUNT; do
-        set_defconfig "CONFIG_$opt" y
-    done
-
-    if grep -qsE '^[[:space:]]*config[[:space:]]+KSU_MANUAL_SU([[:space:]]|$)' "$KERNEL_SRC/KernelSU/kernel/Kconfig"; then
-        set_defconfig CONFIG_KSU_MANUAL_SU y
-    fi
-
-    # 注意：这里不要添加
-    #   - CONFIG_IP_SET* / CONFIG_CIFS / CONFIG_NET_SCH_CAKE / BBRv3 等网络增强项
-    #   - ZRAM 转模块 / zram.ko 进 system_dlkm_modules / LZ4KD 等改动
-    # 保持 GKI 原生 defconfig 默认值即可
+    # 不写入 defconfig（依赖 Kconfig 默认值自动启用，Verify 步骤检查产物 config）：
+    #   CONFIG_KSU、所有 CONFIG_KSU_SUSFS_* 子项、CONFIG_NOMOUNT、CONFIG_TMPFS_XATTR
+    # 不添加：
+    #   CONFIG_IP_SET* / CONFIG_CIFS / CONFIG_NET_SCH_* / BBRv3 / ZRAM 改造 / LZ4KD
 
     # Fix: Patch stamp.bzl to remove -maybe-dirty suffix and enable custom timestamp
     if [ -f "$STAMP_BZL" ]; then
