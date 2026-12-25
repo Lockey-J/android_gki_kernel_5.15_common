@@ -8,30 +8,43 @@
 MODULE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$MODULE_DIR/common.sh"
 
+# 只输出 commit（stdout 仅一行），日志一律不写 stdout，避免污染命令替换
 resolve_nomount_commit() {
     local commit="${NOMOUNT_COMMIT:-}"
     if [ -z "$commit" ]; then
         commit="$(git ls-remote "$NOMOUNT_REPO_URL" refs/heads/master 2>/dev/null | awk 'NR==1{print $1}')"
-        if [ -z "$commit" ]; then
-            warn "无法解析 NoMount master 最新 commit，回退到兜底值 $NOMOUNT_COMMIT_FALLBACK"
-            commit="$NOMOUNT_COMMIT_FALLBACK"
-        else
-            log "NoMount 最新 master commit: $commit"
-        fi
-    else
-        log "NoMount 指定 commit: $commit"
     fi
-    echo "$commit"
+    if [ -z "$commit" ]; then
+        echo "$NOMOUNT_COMMIT_FALLBACK"
+    else
+        echo "$commit"
+    fi
 }
 
 setup_nomount() {
     log "Setting up NoMount..."
     local commit
     commit="$(resolve_nomount_commit)"
+    # 单行、无空白，便于日志与产物记录
+    commit="$(printf '%s' "$commit" | tr -d '[:space:]')"
+    case "$commit" in
+        [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) ;;
+        *) error "解析到的 NoMount commit 非法：[$commit]"; exit 1 ;;
+    esac
     echo "$commit" > "$(dirname "$KERNEL_SRC")/nomount_commit.txt"
 
+    if [ "${NOMOUNT_COMMIT:-}" = "" ]; then
+        if [ "$commit" = "$NOMOUNT_COMMIT_FALLBACK" ]; then
+            warn "无法解析 NoMount master 最新 commit，回退到兜底值 $NOMOUNT_COMMIT_FALLBACK"
+        else
+            log "NoMount 最新 master commit: $commit"
+        fi
+    else
+        log "NoMount 指定 commit: $commit"
+    fi
+
     local setup_sh="/tmp/nomount_setup.sh"
-    local raw_url="${NOMOUNT_REPO_URL}/raw/${commit}/kernel/setup.sh"
+    local raw_url="https://raw.githubusercontent.com/maxsteeel/nomount/${commit}/kernel/setup.sh"
     log "Fetching NoMount setup.sh: $raw_url"
     curl -fsSL "$raw_url" -o "$setup_sh" || {
         error "无法下载 NoMount setup.sh：$raw_url"
