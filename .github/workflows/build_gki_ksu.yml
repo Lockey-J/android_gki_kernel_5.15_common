@@ -218,6 +218,7 @@ jobs:
       run: |
         TAG="corot-sukisu-susfs-nomount-$(TZ=Asia/Shanghai date +%Y%m%d-%H%M)"
         gh release create "$TAG" \
+          --repo "$GITHUB_REPOSITORY" \
           android_gki_kernel_5.15_common/out/corot-sukisu-boot-lz4.img \
           android_gki_kernel_5.15_common/out/anykernel.zip \
           --title "corot GKI + SukiSU-Nova + SUSFS v2.4.0 + NoMount $(TZ=Asia/Shanghai date +%Y%m%d)" \
