@@ -63,13 +63,30 @@ apply_config_fixes() {
     # ---- 显式配置项（按 Kconfig 菜单顺序：drivers/KernelSU 末尾 → 紧邻 fs 之前）----
     # Kconfig 顺序：KernelSU 菜单内 config KPM 在 menu "KernelSU - SUSFS" 之前
     local block=""
+    local kpm_enabled="${ENABLE_KPM:-false}"
     if grep -qsE '^[[:space:]]*config[[:space:]]+KPM([[:space:]]|$)' "$KERNEL_SRC/KernelSU/kernel/Kconfig"; then
-        block="# CONFIG_KPM is not set"$'\n'"CONFIG_KSU_SUSFS=y"
+        if [ "$kpm_enabled" = "true" ]; then
+            # KPM 默认 y，不写入 defconfig；KPM select KALLSYMS_ALL 会让
+            # savedefconfig 省略 CONFIG_KALLSYMS_ALL=y，因此需从 defconfig 删除显式行
+            block="CONFIG_KSU_SUSFS=y"
+            # 清理可能残留的 KPM 关闭项，保证幂等
+            sed -i -E '/^# CONFIG_KPM is not set$/d; /^CONFIG_KPM=/d' "$GKI_DEFCONFIG"
+            if grep -q '^CONFIG_KALLSYMS_ALL=y$' "$GKI_DEFCONFIG"; then
+                sed -i '/^CONFIG_KALLSYMS_ALL=y$/d' "$GKI_DEFCONFIG"
+                log "KPM enabled: removed explicit CONFIG_KALLSYMS_ALL=y (selected by KPM)"
+            fi
+        else
+            block="# CONFIG_KPM is not set"$'\n'"CONFIG_KSU_SUSFS=y"
+        fi
     else
-        warn "SukiSU-Nova Kconfig 中未找到 config KPM，跳过 KPM 关闭项"
+        warn "SukiSU-Nova Kconfig 中未找到 config KPM，跳过 KPM 配置项"
         block="CONFIG_KSU_SUSFS=y"
     fi
-    log "Enabling CONFIG_KSU_SUSFS=y (+ disabling KPM) at canonical position in gki_defconfig..."
+    if [ "$kpm_enabled" = "true" ]; then
+        log "Enabling CONFIG_KSU_SUSFS=y (KPM kept enabled via Kconfig default y)..."
+    else
+        log "Enabling CONFIG_KSU_SUSFS=y (+ disabling KPM) at canonical position in gki_defconfig..."
+    fi
     insert_defconfig_before "CONFIG_EXT4_FS=y" "$block"
 
     # 不写入 defconfig（依赖 Kconfig 默认值自动启用，Verify 步骤检查产物 config）：

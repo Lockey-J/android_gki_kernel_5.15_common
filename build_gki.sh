@@ -35,6 +35,7 @@ SKIP_BUILD=false
 PACK_AK3=false
 PACK_IMG=false
 ENABLE_KSU=false
+ENABLE_KPM=false
 CLEAN_CACHE=true # Default to cleaning the cache
 PERF_PROFILE="max"  # 默认全速
 show_usage() {
@@ -42,6 +43,7 @@ show_usage() {
     echo ""
     echo "Options:"
     echo "  --ksu          Enable SukiSU-Nova (builtin 35203) + SUSFS v2.4.0 (inline hooks) + NoMount (latest)"
+    echo "  --kpm          Keep KPM enabled (default: KPM disabled); implies --ksu"
     echo "  --ak3          Only pack anykernel.zip (skip build)"
     echo "  --img          Only pack boot.img and Image.gz (skip build)"
     echo "  --profile      Build performance profile: max (default), balanced, cool"
@@ -60,6 +62,11 @@ while [[ $# -gt 0 ]]; do
     case $1 in
         --ksu)
             ENABLE_KSU=true
+            shift
+            ;;
+        --kpm)
+            ENABLE_KSU=true
+            ENABLE_KPM=true
             shift
             ;;
         --ak3)

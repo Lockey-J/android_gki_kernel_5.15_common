@@ -8,6 +8,11 @@ on:
         required: false
         default: true
         type: boolean
+      enable_kpm:
+        description: "Enable KPM (default: disabled)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -128,7 +133,13 @@ jobs:
         # 设置 Bazel 资源限制以防止 OOM
         export BAZEL_FLAGS="--local_ram_resources=10240 --local_cpu_resources=4"
         set -o pipefail
-        ./build_gki.sh --ksu 2>&1 | tee "$GITHUB_WORKSPACE/build_ci.log"
+        if [ "${{ inputs.enable_kpm }}" = "true" ]; then
+          echo ">>> KPM enabled build"
+          ./build_gki.sh --ksu --kpm 2>&1 | tee "$GITHUB_WORKSPACE/build_ci.log"
+        else
+          echo ">>> KPM disabled build"
+          ./build_gki.sh --ksu 2>&1 | tee "$GITHUB_WORKSPACE/build_ci.log"
+        fi
 
     - name: Verify Artifacts and Config
       run: |
@@ -149,9 +160,16 @@ jobs:
         grep -aq "version: 35203" build_ci.log || { echo "::error::SukiSU-Nova 35203 not found in build log"; exit 1; }
         echo "SukiSU-Nova 35203 OK"
         echo "=== SUSFS compile evidence ==="
-        for pat in "SUSFS v2.4.0 (inline hooks) applied" "SUSFS_VERSION: v2.4.0" "using SUSFS_INLINE_HOOK" "KPM is disabled"; do
+        for pat in "SUSFS v2.4.0 (inline hooks) applied" "SUSFS_VERSION: v2.4.0" "using SUSFS_INLINE_HOOK"; do
           grep -aqF "$pat" build_ci.log || { echo "::error::missing build log marker: $pat"; exit 1; }
         done
+        if [ "${{ inputs.enable_kpm }}" = "true" ]; then
+          grep -aqF -- "-- KPM is enabled" build_ci.log || { echo "::error::missing build log marker: -- KPM is enabled"; exit 1; }
+          echo "KPM enabled marker OK"
+        else
+          grep -aqF -- "-- KPM is disabled" build_ci.log || { echo "::error::missing build log marker: -- KPM is disabled"; exit 1; }
+          echo "KPM disabled marker OK"
+        fi
         echo "SUSFS markers OK"
         echo "=== NoMount evidence ==="
         grep -aq "NoMount setup complete" build_ci.log || { echo "::error::NoMount setup not completed"; exit 1; }
@@ -182,7 +200,11 @@ jobs:
             KSU_SUSFS_OPEN_REDIRECT KSU_SUSFS_SUS_MAP NOMOUNT KALLSYMS_ALL; do
             grep -q "^CONFIG_${c}=y" "$CFG" || { echo "::error::missing CONFIG_${c}=y"; exit 1; }
           done
-          if grep -q "^CONFIG_KPM=y" "$CFG"; then echo "::error::KPM must be disabled"; exit 1; fi
+          if [ "${{ inputs.enable_kpm }}" = "true" ]; then
+            grep -q "^CONFIG_KPM=y" "$CFG" || { echo "::error::KPM must be enabled"; exit 1; }
+          else
+            if grep -q "^CONFIG_KPM=y" "$CFG"; then echo "::error::KPM must be disabled"; exit 1; fi
+          fi
           if grep -q "^CONFIG_TCP_CONG_BBR3=" "$CFG"; then echo "::error::BBRv3 must not be enabled"; exit 1; fi
           if grep -q "^CONFIG_IP_SET=" "$CFG"; then echo "::error::IPSet must not be enabled"; exit 1; fi
           echo "config gate OK"
@@ -216,12 +238,19 @@ jobs:
     - name: Create GitHub Release
       if: ${{ success() && inputs.make_release }}
       run: |
-        TAG="corot-sukisu-susfs-nomount-$(TZ=Asia/Shanghai date +%Y%m%d-%H%M)"
+        if [ "${{ inputs.enable_kpm }}" = "true" ]; then
+          FEATURE_SUFFIX="-kpm"
+          KPM_NOTE="KPM enabled"
+        else
+          FEATURE_SUFFIX=""
+          KPM_NOTE="KPM disabled"
+        fi
+        TAG="corot-sukisu-susfs-nomount${FEATURE_SUFFIX}-$(TZ=Asia/Shanghai date +%Y%m%d-%H%M)"
         gh release create "$TAG" \
           --repo "$GITHUB_REPOSITORY" \
           android_gki_kernel_5.15_common/out/corot-sukisu-boot-lz4.img \
           android_gki_kernel_5.15_common/out/anykernel.zip \
-          --title "corot GKI + SukiSU-Nova + SUSFS v2.4.0 + NoMount $(TZ=Asia/Shanghai date +%Y%m%d)" \
-          --notes "Kernel: GKI android13-5.15 (5.15.209) + SukiSU-Nova 35203 (builtin) + SUSFS v2.4.0 (inline hooks) + NoMount (commit $(cat nomount_commit.txt 2>/dev/null || echo unknown)). Disabled: network enhance (BBRv3/IPSet/Qdisc/CIFS), ZRAM/LZ4KD. Assets: corot-sukisu-boot-lz4.img (header v4 + lz4 legacy kernel + 64MB AVB hash footer + stock boot props), anykernel.zip (AnyKernel3, Image.lz4, patch_vbmeta_flag=1)."
+          --title "corot GKI + SukiSU-Nova + SUSFS v2.4.0 + NoMount + ${KPM_NOTE} $(TZ=Asia/Shanghai date +%Y%m%d)" \
+          --notes "Kernel: GKI android13-5.15 (5.15.209) + SukiSU-Nova 35203 (builtin) + SUSFS v2.4.0 (inline hooks) + NoMount (commit $(cat nomount_commit.txt 2>/dev/null || echo unknown)) + ${KPM_NOTE}. Disabled: network enhance (BBRv3/IPSet/Qdisc/CIFS), ZRAM/LZ4KD. Assets: corot-sukisu-boot-lz4.img (header v4 + lz4 legacy kernel + 64MB AVB hash footer + stock boot props), anykernel.zip (AnyKernel3, Image.lz4, patch_vbmeta_flag=1)."
       env:
         GH_TOKEN: ${{ github.token }}
