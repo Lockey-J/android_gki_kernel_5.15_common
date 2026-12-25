@@ -15,7 +15,10 @@
 - 当前状态（2026-12-25）：
   - 仓库：<https://github.com/Lockey-J/android_gki_kernel_5.15_common>，分支 **`serein`**（本仓库 fork 自 `serein-213/android_gki_kernel_5.15_common`，路径布局为 `common/` 内核树内容在仓库根）。
   - KPM 关闭版已构建校验通过并发布 Release：`corot-sukisu-susfs-nomount-20261225-2136`（run `51789805365`）。
-  - KPM 开启版已通过 workflow 输入 `enable_kpm=true` 触发（run `51795655004`），见 Actions / Releases。
+  - KPM 开启版已构建校验通过并发布 Release：`corot-sukisu-susfs-nomount-kpm-20261225-2226`（run `51795655004`，`enable_kpm=true`，commit `0507b5b6fb`），全部 12 个步骤 success（含校验、上传、创建 Release）。该版 `CONFIG_KPM=y`、`CONFIG_KALLSYMS_ALL=y`。
+    - `corot-sukisu-boot-lz4.img`（67,108,864 字节，sha256 `ea8c88c099f5940b5fce95c0d5903c59837470f7af3465be83a8fca90430dbfc`）
+    - `anykernel.zip`（17,914,540 字节，sha256 `fd1a4c71db731533201c17543b31937caf25f0284a93539a2e5e1f5722ab9d1e`），内含 `Image.lz4`（sha256 `81a1fb23e68d5ac1e26df1bd1f853cbfd5a3278913f8302b047d83984ea46a45`）
+    - 实机提取配置核对：`CONFIG_KPM=y`、`CONFIG_KALLSYMS_ALL=y`、`CONFIG_KSU=y`、`CONFIG_KSU_SUSFS=y`（10 项门禁子项全 y，另有 `CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y`）、`CONFIG_NOMOUNT=y`；`IP_SET`/`CIFS` 未开，BBRv3 未开，无 lz4kd 改造（`CONFIG_ZRAM=m` + `CONFIG_ZRAM_DEF_COMP_LZ4=y` 为 GKI 默认，未做任何 zram/lz4 改造）。
   - 实机尚未验证本次 serein 路线产物；在此之前设备保持原隐藏 root 状态（`boot_a` = `boot_a_hidden-ksu-20261225.img`，`init_boot_a` = `init_boot_a_20261225.img` LKM 版）。
 
 ## 2. 仓库与关键提交（branch `serein`）
@@ -49,6 +52,8 @@
 - `serein-changes/`：**仅存放本次改造修改/新增的文件副本**，通过 `push_*.py` 以 GitHub Git Data API 提交（Windows 无法完整 checkout 仓库，因 `drivers/.../aux.c` 等 Windows 保留文件名；`serein-fork/` 只是对象库）。
 - `push_kpm_support.py`：最新推送脚本模板（Blob→Tree→Commit→Ref），改 `files` 列表即可提交新改动。
 - `deliver-20261225/`：KPM 关闭版 Release 产物本地副本（boot img、anykernel.zip、Image.lz4、build_ci.log）。
+- `deliver-20261225-kpm/`：KPM 开启版 Release 产物本地副本（`corot-sukisu-boot-lz4.img`、`anykernel.zip`、`unzip/Image.lz4`、`unzip/anykernel.sh`、`extracted.config`、`Image`）。
+- `build-51795655004/joblog.txt`：KPM 开启版 run 的完整任务日志（含校验输出；Artifact zip 因下载体积/时间未拉回，Release 资产已下载）。
 - `build-51789805365/`、`build-51795655004/`：Actions 产物下载与日志。
 - `corot-test/`：原厂 `stock-boot.img`、`stock-kernel.lz4`、`avbtool.py`/`avbtool_win.py`、`lz4.exe`、`boot_sign_key.pem` 等刷机/对比工具。
 - `boot-backup-20261225/`：设备分区备份：`boot_a_hidden-ksu-20261225.img`（回滚用）、`boot_b_20261225.img`、`init_boot_a_20261225.img`（当前 LKM root 依赖）、`vbmeta_a_20261225.img`、`vendor_boot_a_20261225.img`。
@@ -144,7 +149,7 @@ GitHub Actions（唯一推荐构建方式）：
 
 ## 9. 下一步待办
 
-1. 查看 run `51795655004`（KPM 开启版）结果：成功后下载 Artifact / Release `corot-sukisu-susfs-nomount-kpm-*`，与 KPM 关闭版分别实机刷入测试。
+1. ~~查看 run `51795655004`（KPM 开启版）结果~~：已成功并发布 Release `corot-sukisu-susfs-nomount-kpm-20261225-2226`，本地副本 `deliver-20261225-kpm/`。下一步实机刷入测试（KPM 关闭版与 KPM 开启版分别测试，建议先测关闭版，再测开启版）。
 2. 实机验证清单：能开机进入系统；`uname -a` 版本为 `5.15.209-corot-sukisu-android13-8-20261225`；SukiSU 管理器识别 35203；SUSFS 功能模块可用（管理器里查看 SUSFS 状态）；NoMount 生效；KPM 管理器加载 KPM 模块（仅 KPM 开启版）。
 3. 若实机失败：抓 `dmesg`/last_kmsg 或串口日志定位；先回滚 `boot_a_hidden-ksu-20261225.img` 保证可用性，再按第 4 节配置/日志继续排查（不要盲目重启或改生产配置）。
 4. 如需更新部件版本：改 `build_gki_ksu.yml` 的 `SUKISU_COMMIT`/`SUKISU_MAIN_COMMITS`/`SUSFS_COMMIT` 并同步 `lib/ksu.sh`/`lib/susfs.sh` 中固定值；NoMount 无需改，自动解析最新 commit 并记录在 `nomount_commit.txt`。
