@@ -15,6 +15,10 @@ resolve_nomount_commit() {
         commit="$(git ls-remote "$NOMOUNT_REPO_URL" refs/heads/master 2>/dev/null | awk 'NR==1{print $1}')"
     fi
     if [ -z "$commit" ]; then
+        commit="$(curl -fsSL --max-time 20 "https://api.github.com/repos/maxsteeel/nomount/commits/master" 2>/dev/null \
+            | grep -m1 '"sha"' | cut -d'"' -f4)"
+    fi
+    if [ -z "$commit" ]; then
         echo "$NOMOUNT_COMMIT_FALLBACK"
     else
         echo "$commit"

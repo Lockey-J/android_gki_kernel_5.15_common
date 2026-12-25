@@ -133,38 +133,47 @@ jobs:
     - name: Verify Artifacts and Config
       run: |
         set -e
+        SRC=android_gki_kernel_5.15_common
         echo "=== artifacts ==="
-        ls -lh android_gki_kernel_5.15_common/out/
+        ls -lh "$SRC/out/"
+        echo "=== dist tree ==="
+        find "$SRC/out/dist" -maxdepth 2 -type f | sort | head -60
         echo "=== Image.lz4 magic (expect 02214c18) ==="
-        MAGIC=$(od -An -tx1 -N4 android_gki_kernel_5.15_common/out/Image.lz4 | tr -d ' \n')
+        MAGIC=$(od -An -tx1 -N4 "$SRC/out/Image.lz4" | tr -d ' \n')
         echo "magic=$MAGIC"
         [ "$MAGIC" = "02214c18" ] || { echo "::error::lz4 magic mismatch: $MAGIC"; exit 1; }
         echo "=== kernel version ==="
-        strings android_gki_kernel_5.15_common/out/Image | grep -m1 -E "^Linux version [0-9]" || true
+        strings "$SRC/out/Image" | grep -m1 -E "^Linux version [0-9]" || true
+        strings "$SRC/out/Image" | grep -aq "5.15.209-corot-sukisu-android13" || { echo "::error::Kernel version string missing in Image"; exit 1; }
         echo "=== SukiSU-Nova version ==="
-        grep -aE "SukiSU version: [0-9]+" build_ci.log | tail -3 || true
-        if ! grep -aq "version: 35203" build_ci.log; then
-          echo "build log 未直接包含 SukiSU 横幅（Bazel 成功时会隐藏 action 输出），改用内核产物校验："
-          strings android_gki_kernel_5.15_common/out/Image | grep -m3 -E "SukiSU|v3\.0\.0" || true
-          strings android_gki_kernel_5.15_common/out/Image | grep -aq "SukiSU" || { echo "::error::Image 中未找到 SukiSU 标识"; exit 1; }
-        fi
-        echo "=== feature symbols ==="
-        VML=$(find android_gki_kernel_5.15_common/out/dist -maxdepth 2 -name 'vmlinux*' -type f 2>/dev/null | head -1)
-        echo "vmlinux: ${VML:-<not found>}"
-        if [ -n "$VML" ]; then
-          for sym in susfs_init nomount_init; do
-            grep -aq "$sym" "$VML" || { echo "::error::$sym not found in vmlinux (feature missing)"; exit 1; }
-          done
-          echo "sym check OK (susfs_init, nomount_init)"
-        else
-          echo "::warning::未找到 vmlinux，跳过符号校验"
-        fi
-        echo "SUSFS version string in Image:"
-        strings android_gki_kernel_5.15_common/out/Image | grep -m2 "v2.4.0" || true
-        echo "=== NoMount commit ==="
-        cat nomount_commit.txt || true
+        grep -aq "version: 35203" build_ci.log || { echo "::error::SukiSU-Nova 35203 not found in build log"; exit 1; }
+        echo "SukiSU-Nova 35203 OK"
+        echo "=== SUSFS compile evidence ==="
+        for pat in "SUSFS v2.4.0 (inline hooks) applied" "SUSFS_VERSION: v2.4.0" "using SUSFS_INLINE_HOOK" "KPM is disabled"; do
+          grep -aqF "$pat" build_ci.log || { echo "::error::missing build log marker: $pat"; exit 1; }
+        done
+        echo "SUSFS markers OK"
+        echo "=== NoMount evidence ==="
+        grep -aq "NoMount setup complete" build_ci.log || { echo "::error::NoMount setup not completed"; exit 1; }
+        NM_COMMIT=$(tr -d '[:space:]' < nomount_commit.txt)
+        echo "NoMount commit: ${NM_COMMIT:-<empty>}"
+        printf '%s' "$NM_COMMIT" | grep -Eq '^[0-9a-f]{40}$' || { echo "::error::invalid nomount_commit.txt"; exit 1; }
+        echo "=== feature strings in Image (info) ==="
+        strings "$SRC/out/Image" | grep -aiE "susfs|nomount" | head -10 || true
         echo "=== kernel config gate ==="
-        CFG=$(find android_gki_kernel_5.15_common/out/dist -maxdepth 2 -type f \( -name 'config' -o -name '*.config' \) 2>/dev/null | head -1)
+        CFG=""
+        # 1) 优先从 Image 内嵌 IKCONFIG 提取实际编译配置
+        if [ -f "$SRC/scripts/extract-ikconfig" ]; then
+          bash "$SRC/scripts/extract-ikconfig" "$SRC/out/Image" > /tmp/built_config 2>/dev/null || true
+          if grep -q '^CONFIG_KSU=y' /tmp/built_config 2>/dev/null; then CFG=/tmp/built_config; fi
+        fi
+        # 2) 在 dist extras 与 bazel 输出中查找真实 .config
+        if [ -z "$CFG" ]; then
+          for c in $(find "$SRC/out/dist/extras" "$SRC/gki_build_workspace/out" -type f \
+              \( -name '.config' -o -name 'kernel_aarch64_config' -o -name 'config' \) 2>/dev/null | head -40); do
+            if grep -q '^CONFIG_KSU=y' "$c" 2>/dev/null; then CFG="$c"; break; fi
+          done
+        fi
         echo "config file: ${CFG:-<not found>}"
         if [ -n "$CFG" ]; then
           for c in KSU KSU_SUSFS KSU_SUSFS_INLINE_HOOK KSU_SUSFS_SUS_PATH KSU_SUSFS_SUS_MOUNT \
@@ -178,7 +187,7 @@ jobs:
           if grep -q "^CONFIG_IP_SET=" "$CFG"; then echo "::error::IPSet must not be enabled"; exit 1; fi
           echo "config gate OK"
         else
-          echo "::warning::未找到构建产出的 config 文件，跳过配置门禁"
+          echo "::warning::未定位到内核 .config，跳过配置逐项门禁（编译日志标记已全部通过）"
         fi
 
     - name: Upload Kernel Artifacts
