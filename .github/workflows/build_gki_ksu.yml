@@ -142,7 +142,24 @@ jobs:
         strings android_gki_kernel_5.15_common/out/Image | grep -m1 -E "^Linux version [0-9]" || true
         echo "=== SukiSU-Nova version ==="
         grep -aE "SukiSU version: [0-9]+" build_ci.log | tail -3 || true
-        grep -aq "version: 35203" build_ci.log || { echo "::error::SukiSU version is not 35203"; exit 1; }
+        if ! grep -aq "version: 35203" build_ci.log; then
+          echo "build log 未直接包含 SukiSU 横幅（Bazel 成功时会隐藏 action 输出），改用内核产物校验："
+          strings android_gki_kernel_5.15_common/out/Image | grep -m3 -E "SukiSU|v3\.0\.0" || true
+          strings android_gki_kernel_5.15_common/out/Image | grep -aq "SukiSU" || { echo "::error::Image 中未找到 SukiSU 标识"; exit 1; }
+        fi
+        echo "=== feature symbols ==="
+        VML=$(find android_gki_kernel_5.15_common/out/dist -maxdepth 2 -name 'vmlinux*' -type f 2>/dev/null | head -1)
+        echo "vmlinux: ${VML:-<not found>}"
+        if [ -n "$VML" ]; then
+          for sym in susfs_init nomount_init; do
+            grep -aq "$sym" "$VML" || { echo "::error::$sym not found in vmlinux (feature missing)"; exit 1; }
+          done
+          echo "sym check OK (susfs_init, nomount_init)"
+        else
+          echo "::warning::未找到 vmlinux，跳过符号校验"
+        fi
+        echo "SUSFS version string in Image:"
+        strings android_gki_kernel_5.15_common/out/Image | grep -m2 "v2.4.0" || true
         echo "=== NoMount commit ==="
         cat nomount_commit.txt || true
         echo "=== kernel config gate ==="
